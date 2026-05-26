@@ -8,3 +8,4 @@ __pycache__/
 render-test/
 gs-number-test/
 invert_pdf_for_preview.py
+PreviewSelectionColor/build/

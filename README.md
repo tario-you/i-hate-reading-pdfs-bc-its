@@ -30,3 +30,14 @@ brew install ghostscript imagemagick
 ```
 
 The raster fallback is more brute-force but can make text blurry at high zoom because pages become images.
+
+## Preview Selection Plugin
+
+`PreviewSelectionColor/` is an experimental MacForge/SIMBL plugin that tries to force Preview PDF selections to use the same color when focused and unfocused.
+
+```bash
+make -C PreviewSelectionColor
+make -C PreviewSelectionColor install
+```
+
+Modern macOS blocks this kind of app injection by default. You need MacForge-style injection set up before the plugin can load into Preview.
