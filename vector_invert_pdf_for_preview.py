@@ -10,6 +10,7 @@ text. Existing annotations remain attached to the PDF.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -39,18 +40,28 @@ def invert_unit(value: object) -> Decimal:
     return Decimal("1") - clamp01(value)
 
 
-def cmyk_to_inverted_rgb(operands: list[object]) -> list[Decimal]:
+@dataclass(frozen=True)
+class Theme:
+    background: Decimal
+    foreground: Decimal
+
+    def map(self, value: object) -> Decimal:
+        value = clamp01(value)
+        return (self.background + (self.foreground - self.background) * value).normalize()
+
+
+def cmyk_to_inverted_rgb(operands: list[object], theme: Theme) -> list[Decimal]:
     c, m, y, k = (clamp01(item) for item in operands)
     # Approximate CMYK -> RGB, then invert. This maps rich/standard black to
     # white, and white paper fills to black.
     return [
-        min(Decimal("1"), c + k),
-        min(Decimal("1"), m + k),
-        min(Decimal("1"), y + k),
+        theme.map(min(Decimal("1"), c + k)),
+        theme.map(min(Decimal("1"), m + k)),
+        theme.map(min(Decimal("1"), y + k)),
     ]
 
 
-def rewritten_instruction(instruction: object) -> object:
+def rewritten_instruction(instruction: object, theme: Theme) -> object:
     if isinstance(instruction, pikepdf.ContentStreamInlineImage):
         return instruction
 
@@ -58,20 +69,22 @@ def rewritten_instruction(instruction: object) -> object:
     operands = list(instruction.operands)
 
     if operator in {"g", "G"} and len(operands) == 1:
-        return [invert_unit(operands[0])], Operator(operator)
+        return [theme.map(invert_unit(operands[0]))], Operator(operator)
 
     if operator in {"rg", "RG"} and len(operands) == 3:
-        return [invert_unit(item) for item in operands], Operator(operator)
+        return [theme.map(invert_unit(item)) for item in operands], Operator(operator)
 
     if operator == "k" and len(operands) == 4:
-        return cmyk_to_inverted_rgb(operands), Operator("rg")
+        return cmyk_to_inverted_rgb(operands, theme), Operator("rg")
 
     if operator == "K" and len(operands) == 4:
-        return cmyk_to_inverted_rgb(operands), Operator("RG")
+        return cmyk_to_inverted_rgb(operands, theme), Operator("RG")
 
     if operator in {"sc", "SC", "scn", "SCN"}:
         rewritten = [
-            invert_unit(item) if isinstance(item, (int, float, Decimal)) else item
+            theme.map(invert_unit(item))
+            if isinstance(item, (int, float, Decimal))
+            else item
             for item in operands
         ]
         return rewritten, Operator(operator)
@@ -79,9 +92,9 @@ def rewritten_instruction(instruction: object) -> object:
     return operands, Operator(operator)
 
 
-def rewrite_content_stream(stream_or_page: object) -> bytes:
+def rewrite_content_stream(stream_or_page: object, theme: Theme) -> bytes:
     instructions = pikepdf.parse_content_stream(stream_or_page)
-    rewritten = [rewritten_instruction(item) for item in instructions]
+    rewritten = [rewritten_instruction(item, theme) for item in instructions]
     return pikepdf.unparse_content_stream(rewritten)
 
 
@@ -94,12 +107,20 @@ def page_box(page: pikepdf.Page) -> tuple[Decimal, Decimal, Decimal, Decimal]:
     return llx, lly, urx - llx, ury - lly
 
 
-def black_background(page: pikepdf.Page) -> bytes:
+def dark_background(page: pikepdf.Page, theme: Theme) -> bytes:
     llx, lly, width, height = page_box(page)
-    return f"q\n0 0 0 rg\n{llx} {lly} {width} {height} re\nf\nQ\n".encode("ascii")
+    background = theme.background.normalize()
+    return (
+        f"q\n{background} {background} {background} rg\n"
+        f"{llx} {lly} {width} {height} re\nf\nQ\n"
+    ).encode("ascii")
 
 
-def rewrite_form_xobjects(resources: object, seen: set[tuple[int, int]]) -> None:
+def rewrite_form_xobjects(
+    resources: object,
+    seen: set[tuple[int, int]],
+    theme: Theme,
+) -> None:
     if not resources or "/XObject" not in resources:
         return
 
@@ -111,17 +132,17 @@ def rewrite_form_xobjects(resources: object, seen: set[tuple[int, int]]) -> None
             seen.add(objgen)
 
         if xobject.get("/Subtype") == "/Form":
-            xobject.write(rewrite_content_stream(xobject))
-            rewrite_form_xobjects(xobject.get("/Resources"), seen)
+            xobject.write(rewrite_content_stream(xobject, theme))
+            rewrite_form_xobjects(xobject.get("/Resources"), seen, theme)
 
 
-def convert(input_pdf: Path, output_pdf: Path) -> None:
+def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
     with pikepdf.open(input_pdf, allow_overwriting_input=False) as pdf:
         seen_xobjects: set[tuple[int, int]] = set()
         for index, page in enumerate(pdf.pages, 1):
             try:
-                rewrite_form_xobjects(page.obj.get("/Resources"), seen_xobjects)
-                content = black_background(page) + rewrite_content_stream(page)
+                rewrite_form_xobjects(page.obj.get("/Resources"), seen_xobjects, theme)
+                content = dark_background(page, theme) + rewrite_content_stream(page, theme)
                 page.obj["/Contents"] = pdf.make_stream(content)
             except Exception as exc:
                 raise RuntimeError(f"Failed to rewrite page {index}") from exc
@@ -140,6 +161,18 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="Output PDF path. Defaults to '<input>.vector-dark.pdf'.",
     )
+    parser.add_argument(
+        "--background-gray",
+        type=Decimal,
+        default=Decimal("0.10"),
+        help="Dark page background from 0.0 black to 1.0 white",
+    )
+    parser.add_argument(
+        "--foreground-gray",
+        type=Decimal,
+        default=Decimal("0.96"),
+        help="Light text target from 0.0 black to 1.0 white",
+    )
     return parser.parse_args()
 
 
@@ -157,8 +190,24 @@ def main() -> int:
     if input_pdf == output_pdf:
         print("Refusing to overwrite the input PDF.", file=sys.stderr)
         return 2
+    if not Decimal("0") <= args.background_gray <= Decimal("1"):
+        print("--background-gray must be between 0 and 1", file=sys.stderr)
+        return 2
+    if not Decimal("0") <= args.foreground_gray <= Decimal("1"):
+        print("--foreground-gray must be between 0 and 1", file=sys.stderr)
+        return 2
+    if args.background_gray >= args.foreground_gray:
+        print("--background-gray must be lower than --foreground-gray", file=sys.stderr)
+        return 2
 
-    convert(input_pdf, output_pdf)
+    convert(
+        input_pdf,
+        output_pdf,
+        Theme(
+            background=args.background_gray,
+            foreground=args.foreground_gray,
+        ),
+    )
     print(output_pdf)
     return 0
 
