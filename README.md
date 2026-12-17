@@ -31,6 +31,23 @@ brew install ghostscript imagemagick
 
 The raster fallback is more brute-force but can make text blurry at high zoom because pages become images.
 
+## Open every light PDF dark automatically
+
+`DarkPDFOpener/` builds `Dark PDF.app`, a background app set as the default PDF opener.
+When a PDF is opened (double-click, browser download, mail attachment), it samples up to five pages:
+a light PDF is converted with the vector converter and the dark copy opens in Preview; an already dark PDF opens as is.
+
+```bash
+DarkPDFOpener/build.sh            # build to ~/Applications, set as default PDF opener
+"$HOME/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --check file.pdf   # show the decision
+"$HOME/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --uninstall        # give PDFs back to Preview
+```
+
+- Dark copies live in `~/Library/Application Support/DarkPDF/copies/`, keyed by file and converter version, so reopening is instant and notes made in the copy stay. Log: `~/Library/Application Support/DarkPDF/dark-pdf.log`.
+- Scanned pages (1-bit JBIG2/CCITT images) are traced into vector outlines with potrace, so they stay sharp at any zoom; the OCR text layer stays selectable. Needs `brew install potrace jbig2dec` (build.sh does it).
+- Pages are 0.18 gray so their edges show against Preview's dark gutter.
+- Opening from inside Preview (File > Open, Open Recent) or with Open With > Preview skips the app and shows the original.
+
 ## Preview Selection Plugin
 
 `PreviewSelectionColor/` is an experimental MacForge/SIMBL plugin that tries to force Preview PDF selections to use the same color when focused and unfocused.
