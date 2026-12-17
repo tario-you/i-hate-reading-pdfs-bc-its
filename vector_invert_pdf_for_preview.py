@@ -16,7 +16,8 @@ from pathlib import Path
 import sys
 
 import pikepdf
-from pikepdf import Operator
+from pikepdf import Name, Operator
+from PIL import Image, ImageOps
 
 
 def default_output(input_pdf: Path) -> Path:
@@ -117,31 +118,88 @@ def dark_background(page: pikepdf.Page, theme: Theme) -> bytes:
 
 
 def rewrite_form_xobjects(
+    pdf: pikepdf.Pdf,
     resources: object,
     seen: set[tuple[int, int]],
+    images: dict[tuple[int, int], pikepdf.Object],
     theme: Theme,
 ) -> None:
     if not resources or "/XObject" not in resources:
         return
 
-    for xobject in resources["/XObject"].values():
+    xobjects = resources["/XObject"]
+    for name, xobject in list(xobjects.items()):
         objgen = getattr(xobject, "objgen", None)
+        subtype = xobject.get("/Subtype")
+
+        if subtype == "/Image":
+            if objgen is not None and objgen in images:
+                xobjects[name] = images[objgen]
+                continue
+
+            image = dark_image_stream(pdf, xobject)
+            xobjects[name] = image
+            if objgen is not None:
+                images[objgen] = image
+            continue
+
         if objgen in seen:
             continue
+
         if objgen is not None:
             seen.add(objgen)
 
-        if xobject.get("/Subtype") == "/Form":
+        if subtype == "/Form":
             xobject.write(rewrite_content_stream(xobject, theme))
-            rewrite_form_xobjects(xobject.get("/Resources"), seen, theme)
+            rewrite_form_xobjects(pdf, xobject.get("/Resources"), seen, images, theme)
+
+
+def invert_image(image: Image.Image) -> Image.Image:
+    if image.mode in {"RGBA", "LA"}:
+        rgba = image.convert("RGBA")
+        rgb = rgba.convert("RGB")
+        inverted = ImageOps.invert(rgb).convert("RGBA")
+        inverted.putalpha(rgba.getchannel("A"))
+        return inverted.convert("RGB")
+
+    return ImageOps.invert(image.convert("RGB"))
+
+
+def dark_image_stream(pdf: pikepdf.Pdf, image_object: pikepdf.Object) -> pikepdf.Object:
+    if image_object.get("/ImageMask"):
+        return image_object
+
+    image = pikepdf.PdfImage(image_object).as_pil_image()
+    inverted = invert_image(image)
+
+    stream = pdf.make_stream(inverted.tobytes())
+    stream[Name("/Type")] = Name("/XObject")
+    stream[Name("/Subtype")] = Name("/Image")
+    stream[Name("/Width")] = inverted.width
+    stream[Name("/Height")] = inverted.height
+    stream[Name("/ColorSpace")] = Name("/DeviceRGB")
+    stream[Name("/BitsPerComponent")] = 8
+
+    for key in (Name("/SMask"), Name("/Mask"), Name("/Interpolate"), Name("/Intent")):
+        if key in image_object:
+            stream[key] = image_object[key]
+
+    return stream
 
 
 def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
     with pikepdf.open(input_pdf, allow_overwriting_input=False) as pdf:
         seen_xobjects: set[tuple[int, int]] = set()
+        converted_images: dict[tuple[int, int], pikepdf.Object] = {}
         for index, page in enumerate(pdf.pages, 1):
             try:
-                rewrite_form_xobjects(page.obj.get("/Resources"), seen_xobjects, theme)
+                rewrite_form_xobjects(
+                    pdf,
+                    page.obj.get("/Resources"),
+                    seen_xobjects,
+                    converted_images,
+                    theme,
+                )
                 content = dark_background(page, theme) + rewrite_content_stream(page, theme)
                 page.obj["/Contents"] = pdf.make_stream(content)
             except Exception as exc:
