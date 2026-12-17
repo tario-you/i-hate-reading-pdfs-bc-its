@@ -44,7 +44,7 @@ DarkPDFOpener/build.sh            # build to ~/Applications, set as default PDF 
 ```
 
 - Dark copies live in `~/Library/Application Support/DarkPDF/copies/`, keyed by file and converter version, so reopening is instant and notes made in the copy stay. Log: `~/Library/Application Support/DarkPDF/dark-pdf.log`.
-- Scanned pages (1-bit JBIG2/CCITT images) are traced into vector outlines with potrace, so they stay sharp at any zoom; the OCR text layer stays selectable. Needs `brew install potrace jbig2dec` (build.sh does it).
+- Scanned pages (1-bit JBIG2/CCITT images) with an OCR text layer: the OCR words are shown as real font text and the scan pixels under them are wiped; whatever OCR did not cover (rules, figures, missed words) is traced into vector outlines with potrace. Everything stays sharp at any zoom. OCR misreads become visible text. Needs `brew install potrace jbig2dec` (build.sh does it).
 - Pages are 0.18 gray so their edges show against Preview's dark gutter.
 - Opening from inside Preview (File > Open, Open Recent) or with Open With > Preview skips the app and shows the original.
 
