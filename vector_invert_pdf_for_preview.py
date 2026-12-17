@@ -23,7 +23,7 @@ import tempfile
 
 import pikepdf
 from pikepdf import Name, Operator
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 
 POTRACE = shutil.which("potrace") or next(
@@ -74,12 +74,15 @@ def cmyk_to_inverted_rgb(operands: list[object], theme: Theme) -> list[Decimal]:
     ]
 
 
-def rewritten_instruction(instruction: object, theme: Theme) -> object:
+def rewritten_instruction(instruction: object, theme: Theme, show_ocr: bool = False) -> object:
     if isinstance(instruction, pikepdf.ContentStreamInlineImage):
         return instruction
 
     operator = str(instruction.operator)
     operands = list(instruction.operands)
+
+    if show_ocr and operator == "Tr" and operands and int(operands[0]) == 3:
+        return [0], Operator("Tr")  # invisible OCR text -> filled vector text
 
     if operator in {"g", "G"} and len(operands) == 1:
         return [theme.map(invert_unit(operands[0]))], Operator(operator)
@@ -105,10 +108,158 @@ def rewritten_instruction(instruction: object, theme: Theme) -> object:
     return operands, Operator(operator)
 
 
-def rewrite_content_stream(stream_or_page: object, theme: Theme) -> bytes:
+def rewrite_content_stream(stream_or_page: object, theme: Theme, show_ocr: bool = False) -> bytes:
     instructions = pikepdf.parse_content_stream(stream_or_page)
-    rewritten = [rewritten_instruction(item, theme) for item in instructions]
+    rewritten = [rewritten_instruction(item, theme, show_ocr) for item in instructions]
     return pikepdf.unparse_content_stream(rewritten)
+
+
+Matrix = tuple[float, float, float, float, float, float]
+IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def mul(m: Matrix, n: Matrix) -> Matrix:
+    """m then n, in PDF's row-vector convention."""
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D, e * A + f * C + E, e * B + f * D + F)
+
+
+def apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = m
+    return a * x + c * y + e, b * x + d * y + f
+
+
+def inverse(m: Matrix) -> Matrix:
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    return (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
+
+
+def ocr_layout(page: pikepdf.Page) -> tuple[list[tuple[float, float, float, float]], dict[str, Matrix]]:
+    """Page-space boxes of invisible (OCR) text runs, and the matrix each XObject is drawn with."""
+    fonts = page.obj.get("/Resources", {}).get("/Font", {})
+    tables: dict[str, dict[int, float]] = {}
+
+    def widths(name: str) -> dict[int, float]:
+        if name not in tables:
+            font = fonts.get(name)
+            table: dict[int, float] = {}
+            if font is not None and font.get("/Widths") is not None:
+                first = int(font.get("/FirstChar", 0))
+                table = {first + i: float(w) for i, w in enumerate(font["/Widths"])}
+            tables[name] = table
+        return tables[name]
+
+    ctm, stack = IDENTITY, []
+    tm = tlm = IDENTITY
+    font, size, tc, tw, th, tl, rise, mode = "", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0
+    boxes: list[tuple[float, float, float, float]] = []
+    placements: dict[str, Matrix] = {}
+
+    def show(data: bytes) -> None:
+        nonlocal tm
+        table = widths(font)
+        advance = sum(
+            (table.get(code, 500.0) / 1000 * size + tc + (tw if code == 32 else 0)) * th for code in data
+        )
+        if mode == 3 and advance > 0:
+            trm = mul(tm, ctm)
+            points = [apply(trm, x, y) for x in (0, advance) for y in (rise - 0.40 * size, rise + 0.90 * size)]
+            xs, ys = [pt[0] for pt in points], [pt[1] for pt in points]
+            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+        tm = mul((1, 0, 0, 1, advance, 0), tm)
+
+    def next_line(tx: float, ty: float) -> None:
+        nonlocal tm, tlm
+        tlm = mul((1, 0, 0, 1, tx, ty), tlm)
+        tm = tlm
+
+    for instruction in pikepdf.parse_content_stream(page):
+        if isinstance(instruction, pikepdf.ContentStreamInlineImage):
+            continue
+        op, args = str(instruction.operator), list(instruction.operands)
+        if op == "q":
+            stack.append(ctm)
+        elif op == "Q":
+            ctm = stack.pop() if stack else IDENTITY
+        elif op == "cm":
+            ctm = mul(tuple(float(v) for v in args), ctm)
+        elif op == "BT":
+            tm = tlm = IDENTITY
+        elif op == "Tf":
+            font, size = str(args[0]), float(args[1])
+        elif op == "Tc":
+            tc = float(args[0])
+        elif op == "Tw":
+            tw = float(args[0])
+        elif op == "Tz":
+            th = float(args[0]) / 100
+        elif op == "TL":
+            tl = float(args[0])
+        elif op == "Ts":
+            rise = float(args[0])
+        elif op == "Tr":
+            mode = int(args[0])
+        elif op == "Td":
+            next_line(float(args[0]), float(args[1]))
+        elif op == "TD":
+            tl = -float(args[1])
+            next_line(float(args[0]), float(args[1]))
+        elif op == "Tm":
+            tlm = tm = tuple(float(v) for v in args)
+        elif op == "T*":
+            next_line(0, -tl)
+        elif op == "Tj":
+            show(bytes(args[0]))
+        elif op == "'":
+            next_line(0, -tl)
+            show(bytes(args[0]))
+        elif op == '"':
+            tw, tc = float(args[0]), float(args[1])
+            next_line(0, -tl)
+            show(bytes(args[2]))
+        elif op == "TJ":
+            for item in args[0]:
+                if isinstance(item, pikepdf.String):
+                    show(bytes(item))
+                else:
+                    tm = mul((1, 0, 0, 1, -float(item) / 1000 * size * th, 0), tm)
+        elif op == "Do":
+            placements[str(args[0])] = ctm
+    return boxes, placements
+
+
+def ocr_wipes(pdf: pikepdf.Pdf) -> tuple[dict[tuple[int, int], list[tuple[float, float, float, float]]], set[int]]:
+    """For scans drawn once under an OCR layer: the pixel boxes its OCR words cover, and those pages."""
+    uses: dict[tuple[int, int], int] = {}
+    for page in pdf.pages:
+        for xobject in page.obj.get("/Resources", {}).get("/XObject", {}).values():
+            uses[xobject.objgen] = uses.get(xobject.objgen, 0) + 1
+
+    wipes: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+    pages: set[int] = set()
+    for index, page in enumerate(pdf.pages):
+        xobjects = page.obj.get("/Resources", {}).get("/XObject", {})
+        scans = {name: x for name, x in xobjects.items() if x.get("/Subtype") == "/Image" and is_bitonal_scan(x)}
+        if not scans:
+            continue
+        boxes, placements = ocr_layout(page)
+        if not boxes:
+            continue
+        for name, image in scans.items():
+            if uses.get(image.objgen) != 1 or name not in placements:
+                continue
+            to_unit = inverse(placements[name])
+            width, height = int(image["/Width"]), int(image["/Height"])
+            rects = []
+            for x0, y0, x1, y1 in boxes:
+                (u0, v0), (u1, v1) = apply(to_unit, x0, y0), apply(to_unit, x1, y1)
+                rects.append((min(u0, u1) * width, (1 - max(v0, v1)) * height,
+                              max(u0, u1) * width, (1 - min(v0, v1)) * height))
+            wipes[image.objgen] = rects
+            pages.add(index)
+    return wipes, pages
 
 
 def page_box(page: pikepdf.Page) -> tuple[Decimal, Decimal, Decimal, Decimal]:
@@ -270,9 +421,14 @@ def bitonal_scans(pdf: pikepdf.Pdf) -> dict[tuple[int, int], pikepdf.Object]:
 
 
 def traced_scans(
-    pdf: pikepdf.Pdf, theme: Theme, workdir: Path, stack: ExitStack
+    pdf: pikepdf.Pdf,
+    theme: Theme,
+    workdir: Path,
+    stack: ExitStack,
+    wipes: dict[tuple[int, int], list[tuple[float, float, float, float]]],
 ) -> dict[tuple[int, int], pikepdf.Object]:
-    """Replace 1-bit scans with potrace vector outlines, so text stays sharp at any zoom."""
+    """Replace 1-bit scans with potrace vector outlines, so what OCR text does not cover
+    (rules, figures, missed words) stays sharp at any zoom."""
     if POTRACE is None:
         return {}
 
@@ -290,6 +446,10 @@ def traced_scans(
         )
         if decode is not None and len(decode) == 2 and float(decode[0]) > float(decode[1]) and not ccitt:
             bitmap = ImageOps.invert(bitmap.convert("L")).convert("1")
+        if objgen in wipes:
+            draw = ImageDraw.Draw(bitmap)
+            for x0, y0, x1, y1 in wipes[objgen]:
+                draw.rectangle((x0 - 2, y0 - 2, x1 + 2, y1 + 2), fill=1)  # white: OCR text replaces it
         pbm = workdir / f"{objgen[0]}-{objgen[1]}.pbm"
         bitmap.save(pbm)
         jobs.append((objgen, pbm, bitmap.size))
@@ -302,7 +462,7 @@ def traced_scans(
         out = pbm.with_suffix(".pdf")
         try:
             subprocess.run(
-                [POTRACE, str(pbm), "-b", "pdf", "-o", str(out), "-r", "72", "-M", "0", "-u", "2", "-C", color],
+                [POTRACE, str(pbm), "-b", "pdf", "-o", str(out), "-r", "72", "-M", "0", "-u", "2", "-t", "8", "-C", color],
                 check=True,
                 capture_output=True,
             )
@@ -362,7 +522,10 @@ def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
     with ExitStack() as stack, pikepdf.open(input_pdf, allow_overwriting_input=False) as pdf:
         workdir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         seen_xobjects: set[tuple[int, int]] = set()
-        converted_images = traced_scans(pdf, theme, workdir, stack)
+        wipes, ocr_pages = ocr_wipes(pdf) if POTRACE else ({}, set())
+        converted_images = traced_scans(pdf, theme, workdir, stack, wipes)
+        fg = theme.foreground.normalize()
+        default_colors = f"{fg} g\n{fg} G\n".encode("ascii")
         for index, page in enumerate(pdf.pages, 1):
             try:
                 rewrite_form_xobjects(
@@ -372,7 +535,11 @@ def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
                     converted_images,
                     theme,
                 )
-                content = dark_background(page, theme) + rewrite_content_stream(page, theme)
+                content = (
+                    dark_background(page, theme)
+                    + default_colors
+                    + rewrite_content_stream(page, theme, show_ocr=index - 1 in ocr_pages)
+                )
                 page.obj["/Contents"] = pdf.make_stream(content)
             except Exception as exc:
                 raise RuntimeError(f"Failed to rewrite page {index}") from exc
