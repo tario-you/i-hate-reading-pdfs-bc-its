@@ -10,14 +10,26 @@ text. Existing annotations remain attached to the PDF.
 from __future__ import annotations
 
 import argparse
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 
 import pikepdf
 from pikepdf import Name, Operator
 from PIL import Image, ImageOps
+
+
+POTRACE = shutil.which("potrace") or next(
+    (p for p in ("/opt/homebrew/bin/potrace", "/usr/local/bin/potrace") if Path(p).exists()),
+    None,
+)
 
 
 def default_output(input_pdf: Path) -> Path:
@@ -137,7 +149,7 @@ def rewrite_form_xobjects(
                 xobjects[name] = images[objgen]
                 continue
 
-            image = dark_image_stream(pdf, xobject)
+            image = dark_image(pdf, xobject, theme)
             xobjects[name] = image
             if objgen is not None:
                 images[objgen] = image
@@ -165,10 +177,169 @@ def invert_image(image: Image.Image) -> Image.Image:
     return ImageOps.invert(image.convert("RGB"))
 
 
-def dark_image_stream(pdf: pikepdf.Pdf, image_object: pikepdf.Object) -> pikepdf.Object:
+def decode_components(colorspace: object) -> int | None:
+    """Components a /Decode flip inverts as gray or RGB, or None if it cannot."""
+    if isinstance(colorspace, pikepdf.Array) and len(colorspace) > 1:
+        family = colorspace[0]
+        if family == "/ICCBased":
+            components = int(colorspace[1].get("/N", 0))
+            return components if components in (1, 3) else None
+        if family == "/CalGray":
+            return 1
+        if family == "/CalRGB":
+            return 3
+        return None
+    if colorspace == "/DeviceGray":
+        return 1
+    if colorspace == "/DeviceRGB":
+        return 3
+    return None
+
+
+def invert_by_decode(image_object: pikepdf.Object, theme: Theme) -> bool:
+    """Invert an image without decoding it (works for JBIG2/CCITT/JPEG scans)."""
+    filters = image_object.get("/Filter")
+    if isinstance(filters, pikepdf.Array):
+        filters = list(filters)
+    else:
+        filters = [] if filters is None else [filters]
+    if any(item == "/JPXDecode" for item in filters):
+        return False  # JPX ignores /Decode
+
+    colorspace = image_object.get("/ColorSpace")
+    if (
+        isinstance(colorspace, pikepdf.Array)
+        and len(colorspace) == 4
+        and colorspace[0] == "/Indexed"
+    ):
+        base, hival, lookup = colorspace[1], colorspace[2], colorspace[3]
+        if decode_components(base) is None:
+            return False
+        data = lookup.read_bytes() if isinstance(lookup, pikepdf.Stream) else bytes(lookup)
+        table = [round(255 * theme.map(invert_unit(Decimal(v) / 255))) for v in range(256)]
+        image_object[Name("/ColorSpace")] = pikepdf.Array(
+            [Name("/Indexed"), base, hival, pikepdf.String(bytes(table[v] for v in data))]
+        )
+        return True
+
+    components = decode_components(colorspace)
+    if components is None:
+        return False
+
+    old = image_object.get("/Decode")
+    if old is not None and len(old) == 2 * components:
+        pairs = [(old[2 * i], old[2 * i + 1]) for i in range(components)]
+    else:
+        pairs = [(0, 1)] * components
+    image_object[Name("/Decode")] = pikepdf.Array(
+        [theme.map(invert_unit(value)) for pair in pairs for value in pair]
+    )
+    return True
+
+
+def is_bitonal_scan(image_object: pikepdf.Object) -> bool:
+    return (
+        not image_object.get("/ImageMask")
+        and int(image_object.get("/BitsPerComponent", 0)) == 1
+        and decode_components(image_object.get("/ColorSpace")) == 1
+    )
+
+
+def bitonal_scans(pdf: pikepdf.Pdf) -> dict[tuple[int, int], pikepdf.Object]:
+    """1-bit page images (typical scans), found the way rewrite_form_xobjects walks."""
+    found: dict[tuple[int, int], pikepdf.Object] = {}
+    seen: set[tuple[int, int]] = set()
+
+    def walk(resources: object) -> None:
+        if not resources or "/XObject" not in resources:
+            return
+        for xobject in resources["/XObject"].values():
+            objgen = xobject.objgen
+            if objgen in seen:
+                continue
+            seen.add(objgen)
+            subtype = xobject.get("/Subtype")
+            if subtype == "/Image" and is_bitonal_scan(xobject):
+                found[objgen] = xobject
+            elif subtype == "/Form":
+                walk(xobject.get("/Resources"))
+
+    for page in pdf.pages:
+        walk(page.obj.get("/Resources"))
+    return found
+
+
+def traced_scans(
+    pdf: pikepdf.Pdf, theme: Theme, workdir: Path, stack: ExitStack
+) -> dict[tuple[int, int], pikepdf.Object]:
+    """Replace 1-bit scans with potrace vector outlines, so text stays sharp at any zoom."""
+    if POTRACE is None:
+        return {}
+
+    jobs = []
+    for objgen, image_object in bitonal_scans(pdf).items():
+        try:
+            bitmap = pikepdf.PdfImage(image_object).as_pil_image().convert("1")
+        except Exception as exc:
+            print(f"warning: kept a scan as raster: {exc}", file=sys.stderr)
+            continue
+        decode = image_object.get("/Decode")
+        filters = image_object.get("/Filter")
+        ccitt = "/CCITTFaxDecode" in (
+            [str(f) for f in filters] if isinstance(filters, pikepdf.Array) else [str(filters)]
+        )
+        if decode is not None and len(decode) == 2 and float(decode[0]) > float(decode[1]) and not ccitt:
+            bitmap = ImageOps.invert(bitmap.convert("L")).convert("1")
+        pbm = workdir / f"{objgen[0]}-{objgen[1]}.pbm"
+        bitmap.save(pbm)
+        jobs.append((objgen, pbm, bitmap.size))
+
+    gray = round(255 * float(theme.foreground))
+    color = f"#{gray:02x}{gray:02x}{gray:02x}"
+
+    def trace(job):
+        objgen, pbm, size = job
+        out = pbm.with_suffix(".pdf")
+        try:
+            subprocess.run(
+                [POTRACE, str(pbm), "-b", "pdf", "-o", str(out), "-r", "72", "-M", "0", "-u", "2", "-C", color],
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"warning: kept a scan as raster: {exc}", file=sys.stderr)
+            return None
+        return objgen, out, size
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        results = [item for item in pool.map(trace, jobs) if item is not None]
+
+    forms: dict[tuple[int, int], pikepdf.Object] = {}
+    for objgen, out, (width, height) in results:
+        source = stack.enter_context(pikepdf.open(out))  # copied lazily: keep open until save
+        form = pdf.copy_foreign(source.pages[0].as_form_xobject())
+        precision = Decimal("0.000000001")
+        form[Name("/BBox")] = pikepdf.Array([0, 0, width, height])
+        form[Name("/Matrix")] = pikepdf.Array(
+            [(Decimal(1) / width).quantize(precision), 0, 0, (Decimal(1) / height).quantize(precision), 0, 0]
+        )
+        forms[objgen] = form
+    return forms
+
+
+def dark_image(pdf: pikepdf.Pdf, image_object: pikepdf.Object, theme: Theme) -> pikepdf.Object:
     if image_object.get("/ImageMask"):
+        return image_object  # stencil: painted with the rewritten fill color
+    if invert_by_decode(image_object, theme):
+        return image_object
+    try:
+        return dark_image_stream(pdf, image_object)
+    except Exception as exc:
+        print(f"warning: left an image unchanged: {exc}", file=sys.stderr)
         return image_object
 
+
+def dark_image_stream(pdf: pikepdf.Pdf, image_object: pikepdf.Object) -> pikepdf.Object:
     image = pikepdf.PdfImage(image_object).as_pil_image()
     inverted = invert_image(image)
 
@@ -188,9 +359,10 @@ def dark_image_stream(pdf: pikepdf.Pdf, image_object: pikepdf.Object) -> pikepdf
 
 
 def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
-    with pikepdf.open(input_pdf, allow_overwriting_input=False) as pdf:
+    with ExitStack() as stack, pikepdf.open(input_pdf, allow_overwriting_input=False) as pdf:
+        workdir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         seen_xobjects: set[tuple[int, int]] = set()
-        converted_images: dict[tuple[int, int], pikepdf.Object] = {}
+        converted_images = traced_scans(pdf, theme, workdir, stack)
         for index, page in enumerate(pdf.pages, 1):
             try:
                 rewrite_form_xobjects(
@@ -205,7 +377,8 @@ def convert(input_pdf: Path, output_pdf: Path, theme: Theme) -> None:
             except Exception as exc:
                 raise RuntimeError(f"Failed to rewrite page {index}") from exc
 
-        pdf.save(output_pdf, min_version="1.4")
+        # Keep already-compressed streams (scans, traced outlines) as they are: re-encoding them is slow.
+        pdf.save(output_pdf, min_version="1.4", stream_decode_level=pikepdf.StreamDecodeLevel.none)
 
 
 def parse_args() -> argparse.Namespace:
