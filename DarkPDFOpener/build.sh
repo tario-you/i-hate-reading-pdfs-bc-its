@@ -1,11 +1,11 @@
 #!/bin/bash
-# Build Dark PDF.app, install it to ~/Applications, and make it the default PDF opener.
+# Build Dark PDF.app, install it to /Applications, and make it the default PDF opener.
 #   DarkPDFOpener/build.sh              build + install + set default
 #   DarkPDFOpener/build.sh --no-default build + install only
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(dirname "$here")"
-app="$HOME/Applications/Dark PDF.app"
+app="/Applications/Dark PDF.app"
 support="$HOME/Library/Application Support/DarkPDF"
 build="$(mktemp -d)/Dark PDF.app"
 
@@ -28,10 +28,10 @@ if ! "$support/venv/bin/python" -c 'import pikepdf, PIL' 2>/dev/null; then
   "$support/venv/bin/pip" install -q -r "$repo/requirements.txt"
 fi
 
-mkdir -p "$HOME/Applications"
 rm -rf "$app"
 mv "$build" "$app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+/System/Library/CoreServices/pbs -update  # Finder's right-click actions
 echo "installed $app"
 if [[ "${1:-}" != "--no-default" ]]; then
   "$app/Contents/MacOS/DarkPDF" --install
