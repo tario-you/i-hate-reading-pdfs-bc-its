@@ -38,11 +38,12 @@ When a PDF is opened (double-click, browser download, mail attachment), it sampl
 a light PDF is converted with the vector converter and the dark copy opens in Preview; an already dark PDF opens as is.
 
 ```bash
-DarkPDFOpener/build.sh            # build to ~/Applications, set as default PDF opener
-"$HOME/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --check file.pdf   # show the decision
-"$HOME/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --uninstall        # give PDFs back to Preview
+DarkPDFOpener/build.sh            # build to /Applications, set as default PDF opener
+"/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --check file.pdf   # show the decision
+"/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --uninstall        # give PDFs back to Preview
 ```
 
+- Right-click one or more PDFs in Finder: `Open in Light Mode` and `Open in Dark Mode`. Light shows the original file; a PDF that is dark to begin with opens as an inverted light copy.
 - Dark copies live in `~/Library/Application Support/DarkPDF/copies/`, keyed by file and converter version, so reopening is instant and notes made in the copy stay. Log: `~/Library/Application Support/DarkPDF/dark-pdf.log`.
 - Scanned pages (1-bit JBIG2/CCITT images) with an OCR text layer: the OCR words are shown as real font text and the scan pixels under them are wiped; whatever OCR did not cover (rules, figures, missed words) is traced into vector outlines with potrace. Everything stays sharp at any zoom. OCR misreads become visible text. Needs `brew install potrace jbig2dec` (build.sh does it).
 - Pages are 0.18 gray so their edges show against Preview's dark gutter.
