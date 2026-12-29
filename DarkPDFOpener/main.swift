@@ -131,11 +131,8 @@ func convertPDF(_ input: URL, to output: URL, look: Look) throws {
 /// and dark ones for files whose folder cannot take a copy.
 func libraryCopy(of source: URL, kind: Kind, look: Look) throws -> URL {
     let (size, modified) = try stamp(source)
-    let version = kind == .pdf ? "\(look.converterArgs)" : "\(look.rawValue)"
-    let body = kind == .pdf ? converter.flatMap { try? Data(contentsOf: $0) } ?? Data() : try recipe(kind, look)
-    let key = hash(Data("\(source.path)|\(size)|\(modified)|\(version)".utf8), body)
-    let name = kind == .image
-        ? source.deletingPathExtension().lastPathComponent + "." + outputExtension(source) : source.lastPathComponent
+    let key = hash(Data("\(source.path)|\(size)|\(modified)|".utf8), try recipe(kind, look))
+    let name = source.deletingPathExtension().lastPathComponent + "." + outputExtension(source)
     return support.appendingPathComponent("copies/\(key)/\(name)")
 }
 
