@@ -1,11 +1,13 @@
-// Dark PDF: the default PDF opener. A light PDF opens in Preview as a dark
-// copy (vector_invert_pdf_for_preview.py); a dark one opens as it is.
+// Dark PDF: the default opener for PDFs, images and MP4/MOV videos. A light one
+// opens as a dark copy, saved next to the original as NAME.dark.EXT; a dark one
+// and a real-life photo open as they are.
 // Finder's right-click menu also gets "Open in Light Mode" and "Open in Dark
 // Mode" (NSServices in Info.plist).
 //
-//   DarkPDF --check FILE.pdf   print page lightness and the decision
-//   DarkPDF --install          make this app the default PDF opener
-//   DarkPDF --uninstall        give PDFs back to Preview
+//   DarkPDF --check FILE...    print what was read and the decision
+//   DarkPDF --make FILE...     make the dark copies without opening them
+//   DarkPDF --install          make this app the default opener
+//   DarkPDF --uninstall        give the files back to Preview and QuickTime Player
 
 import AppKit
 import CryptoKit
@@ -13,6 +15,11 @@ import PDFKit
 import UniformTypeIdentifiers
 
 let preview = URL(fileURLWithPath: "/System/Applications/Preview.app")
+let quickTime = URL(fileURLWithPath: "/System/Applications/QuickTime Player.app")
+let openedTypes: [(UTType, URL)] = [.pdf, .png, .jpeg, .webP, .gif, .tiff, .bmp, .heic].map { ($0, preview) }
+    + [.mpeg4Movie, .quickTimeMovie].map { ($0, quickTime) }
+/// A video still converting after this long opens as it is; its dark copy is there next time.
+let videoPatience = 3.0
 let support = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/DarkPDF")
 let python = support.appendingPathComponent("venv/bin/python")
@@ -79,35 +86,32 @@ func lightness(of url: URL) -> Double? {
     return values.isEmpty ? nil : values[values.count / 2]
 }
 
-/// Copy in the other look, kept per source file and converter version, so
-/// reopening is instant and notes made in the copy stay.
-func converted(_ source: URL, to look: Look) throws -> URL {
-    let fm = FileManager.default
-    guard let script = Bundle.main.url(forResource: "vector_invert_pdf_for_preview", withExtension: "py")
-    else { throw NSError(domain: "DarkPDF", code: 1, userInfo: [NSLocalizedDescriptionKey: "converter missing from app"]) }
-    let attrs = try fm.attributesOfItem(atPath: source.path)
-    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-    let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+func stamp(_ url: URL) throws -> (size: Int64, modified: Double) {
+    let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+    return ((attrs[.size] as? NSNumber)?.int64Value ?? 0,
+            (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+}
+
+func hash(_ parts: Data...) -> String {
     var hasher = SHA256()
-    hasher.update(data: Data("\(source.path)|\(size)|\(mtime)|\(look.converterArgs)".utf8))
-    hasher.update(data: (try? Data(contentsOf: script)) ?? Data())
-    let key = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
-    let dir = support.appendingPathComponent("copies/\(key)")
-    let output = dir.appendingPathComponent(source.lastPathComponent)
-    if fm.fileExists(atPath: output.path) { return output }
+    parts.forEach { hasher.update(data: $0) }
+    return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+}
 
-    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-    // The converter reads a copy this app made, so it needs no folder access of its own.
-    let input = dir.appendingPathComponent(".source.pdf")
-    let partial = dir.appendingPathComponent(".partial.pdf")
-    try? fm.removeItem(at: input)
-    try? fm.removeItem(at: partial)
-    try fm.copyItem(at: source, to: input)
-    defer { try? fm.removeItem(at: input) }
+/// What makes a copy: the converter script for PDFs, a plain inversion for the rest.
+func recipe(_ kind: Kind, _ look: Look) throws -> Data {
+    guard kind == .pdf else { return Data("invert-1".utf8) }
+    guard let script = converter else { throw failure("converter missing from app") }
+    return try Data("\(look.converterArgs)".utf8) + Data(contentsOf: script)
+}
 
+let converter = Bundle.main.url(forResource: "vector_invert_pdf_for_preview", withExtension: "py")
+
+func convertPDF(_ input: URL, to output: URL, look: Look) throws {
+    guard let script = converter else { throw failure("converter missing from app") }
     let task = Process()
     task.executableURL = python
-    task.arguments = [script.path, input.path, partial.path] + look.converterArgs
+    task.arguments = [script.path, input.path, output.path] + look.converterArgs
     // Apps start with a bare PATH; potrace and jbig2dec (scanned pages) live in Homebrew.
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -119,28 +123,156 @@ func converted(_ source: URL, to look: Look) throws -> URL {
     let stderr = errors.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
     guard task.terminationStatus == 0 else {
-        let tail = String(decoding: stderr.suffix(400), as: UTF8.self)
-        throw NSError(domain: "DarkPDF", code: Int(task.terminationStatus),
-                      userInfo: [NSLocalizedDescriptionKey: "converter failed: \(tail)"])
+        throw failure("converter failed: \(String(decoding: stderr.suffix(400), as: UTF8.self))")
     }
-    try fm.moveItem(at: partial, to: output)
+}
+
+/// Copy in the app's own folder, kept per source file and converter version: light copies,
+/// and dark ones for files whose folder cannot take a copy.
+func libraryCopy(of source: URL, kind: Kind, look: Look) throws -> URL {
+    let (size, modified) = try stamp(source)
+    let key = hash(Data("\(source.path)|\(size)|\(modified)|".utf8), try recipe(kind, look))
+    let name = source.deletingPathExtension().lastPathComponent + "." + outputExtension(source)
+    return support.appendingPathComponent("copies/\(key)/\(name)")
+}
+
+func outputExtension(_ source: URL) -> String {
+    let type = UTType(filenameExtension: source.pathExtension)
+    guard Kind(source) == .image, outputType(for: source) != type else { return source.pathExtension }
+    return outputType(for: source).preferredFilenameExtension ?? "png"
+}
+
+/// Convert in the app's own folder, then put the finished file at `output`.
+func make(_ source: URL, kind: Kind, look: Look, at output: URL, replacing: Bool = false) throws {
+    let fm = FileManager.default
+    let work = support.appendingPathComponent("work/\(UUID().uuidString)")
+    try fm.createDirectory(at: work, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: work) }
+    let input = work.appendingPathComponent("source.\(source.pathExtension)")
+    let partial = work.appendingPathComponent("partial.\(output.pathExtension)")
+    // The converter reads a copy this app made, so it needs no folder access of its own.
+    try fm.copyItem(at: source, to: input)
+    switch kind {
+    case .pdf: try convertPDF(input, to: partial, look: look)
+    case .image: try invertImage(input, to: partial, as: outputType(for: source))
+    case .video: try invertVideo(input, to: partial)
+    }
+    try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if replacing { _ = try fm.replaceItemAt(output, withItemAt: partial) } else { try fm.moveItem(at: partial, to: output) }
+}
+
+// A dark copy carries a note of what it was made from, so this app only ever replaces
+// its own copies, and never one he has written on.
+let markName = "com.tarioyou.DarkPDF"
+
+struct Mark: Codable {
+    var source: String, size: Int64, modified: Double, recipe: String, written: Double
+}
+
+func mark(on url: URL) -> Mark? {
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    let count = getxattr(url.path, markName, &buffer, buffer.count, 0, 0)
+    return count > 0 ? try? JSONDecoder().decode(Mark.self, from: Data(buffer[0..<count])) : nil
+}
+
+func setMark(_ mark: Mark, on url: URL) {
+    guard let data = try? JSONEncoder().encode(mark) else { return }
+    _ = data.withUnsafeBytes { setxattr(url.path, markName, $0.baseAddress, data.count, 0, 0) }
+}
+
+/// Mail attachments, app caches and temporary files have no folder of his to save into.
+func hasOwnFolder(_ source: URL) -> Bool {
+    let path = source.resolvingSymlinksInPath().path
+    let library = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/"
+    if path.hasPrefix(library) {
+        return ["Mobile Documents/", "CloudStorage/"].contains { path.hasPrefix(library + $0) }
+    }
+    return !path.hasPrefix("/private/var/folders/") && !path.hasPrefix("/var/folders/")
+}
+
+/// The dark copy next to `source`, made if it is missing or out of date.
+func darkBeside(_ source: URL, kind: Kind) throws -> URL {
+    let fm = FileManager.default
+    let (size, modified) = try stamp(source)
+    let recipe = hash(try recipe(kind, .dark))
+    let base = source.deletingPathExtension().lastPathComponent
+    for number in 1...99 {
+        let name = "\(base).dark\(number == 1 ? "" : " \(number)").\(outputExtension(source))"
+        let output = source.deletingLastPathComponent().appendingPathComponent(name)
+        var replacing = false
+        if fm.fileExists(atPath: output.path) {
+            let written = try stamp(output).modified
+            guard let old = mark(on: output) else {
+                if written >= modified, kind == .pdf { return output }  // saved over by another app
+                continue
+            }
+            guard old.source == source.lastPathComponent else { continue }
+            let current = old.size == size && old.modified == modified
+            let edited = abs(old.written - written) > 0.001
+            if current && (edited || old.recipe == recipe) { return output }
+            if edited { continue }
+            replacing = true
+        }
+        let library = try libraryCopy(of: source, kind: kind, look: .dark)
+        if !replacing, fm.fileExists(atPath: library.path) {
+            try fm.copyItem(at: library, to: output)  // made by an earlier version; may hold his notes
+        } else {
+            try make(source, kind: kind, look: .dark, at: output, replacing: replacing)
+        }
+        setMark(Mark(source: source.lastPathComponent, size: size, modified: modified, recipe: recipe,
+                     written: try stamp(output).modified), on: output)
+        return output
+    }
+    throw failure("no free name for a dark copy")
+}
+
+func converted(_ source: URL, kind: Kind, look: Look) throws -> URL {
+    if look == .dark && hasOwnFolder(source) {
+        do { return try darkBeside(source, kind: kind) } catch {
+            log("not-beside error=\(error.localizedDescription) \(source.path)")
+        }
+    }
+    let output = try libraryCopy(of: source, kind: kind, look: look)
+    if !FileManager.default.fileExists(atPath: output.path) { try make(source, kind: kind, look: look, at: output) }
     return output
 }
 
-/// The file Preview should show for `source` in the wanted look.
-func target(for source: URL, look: Look) -> URL {
+/// The original of a dark copy this app saved.
+func original(of copy: URL) -> URL? {
+    guard let name = mark(on: copy)?.source else { return nil }
+    let url = copy.deletingLastPathComponent().appendingPathComponent(name)
+    return FileManager.default.fileExists(atPath: url.path) ? url : nil
+}
+
+func read(_ source: URL, _ kind: Kind) -> Reading? {
+    switch kind {
+    case .pdf: return lightness(of: source).map { Reading(light: $0) }
+    case .image: return imageReading(source)
+    case .video: return videoReading(source)
+    }
+}
+
+/// The file to show for `source` in the wanted look. `asked`: he picked the look himself,
+/// so a photo is inverted too.
+func target(for source: URL, look: Look, asked: Bool = false) -> URL {
     let started = Date()
-    guard let light = lightness(of: source) else {
+    if look == .light, let first = original(of: source) { return first }
+    guard let kind = Kind(source), let found = read(source, kind) else {
         log("open-as-is unreadable-or-locked \(source.path)")
         return source
     }
+    let light = found.light
     let already: Look = light > lightThreshold ? .light : .dark
     guard already != look else {
         log(String(format: "open-as-is %@=%.2f %@", already.rawValue, light, source.path))
         return source
     }
+    if kind != .pdf && !asked && found.isPhoto {
+        log(String(format: "open-as-is photo soft=%.2f ink=%.2f %@", found.soft, found.ink, source.path))
+        return source
+    }
     do {
-        let copy = try converted(source, to: look)
+        let copy = try converted(source, kind: kind, look: look)
         log(String(format: "%@ light=%.2f %.2fs %@ -> %@",
                    look.rawValue, light, Date().timeIntervalSince(started), source.path, copy.path))
         return copy
@@ -168,72 +300,110 @@ final class Opener: NSObject, NSApplicationDelegate {
 
     // Finder's right-click actions; the names are NSMessage in Info.plist.
     @objc func openLight(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        open(files(on: pasteboard), as: .light)
+        open(files(on: pasteboard), as: .light, asked: true)
     }
 
     @objc func openDark(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>) {
-        open(files(on: pasteboard), as: .dark)
+        open(files(on: pasteboard), as: .dark, asked: true)
     }
 
     func files(on pasteboard: NSPasteboard) -> [URL] {
         pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     }
 
-    func open(_ urls: [URL], as look: Look) {
+    func open(_ urls: [URL], as look: Look, asked: Bool = false) {
         guard !urls.isEmpty else { return }
         opened = true
-        for url in urls {
-            inFlight += 1
-            DispatchQueue.global(qos: .userInitiated).async {
-                let file = target(for: url, look: look)
-                DispatchQueue.main.async {
-                    NSWorkspace.shared.open([file], withApplicationAt: preview,
-                                            configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                        if let error { log("preview-error \(error.localizedDescription) \(file.path)") }
-                        DispatchQueue.main.async {
-                            self.inFlight -= 1
-                            if self.inFlight == 0 {
-                                // Linger briefly in case more files arrive in a second open event.
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                    if self.inFlight == 0 { NSApp.terminate(nil) }
-                                }
-                            }
-                        }
-                    }
+        // Images opened together share one Preview window, as they do without this app.
+        let images = urls.filter { Kind($0) == .image }
+        if !images.isEmpty {
+            work {
+                var files = images
+                DispatchQueue.concurrentPerform(iterations: images.count) { index in
+                    let file = target(for: images[index], look: look, asked: asked)
+                    DispatchQueue.main.sync { files[index] = file }
                 }
+                DispatchQueue.main.async { self.show(files, in: preview) }
             }
+        }
+        for url in urls where Kind(url) != .image {
+            let video = Kind(url) == .video
+            var shown = false  // main queue only
+            func showOnce(_ file: URL) {
+                if shown { return }
+                shown = true
+                show([file], in: video ? quickTime : preview)
+            }
+            if video { DispatchQueue.main.asyncAfter(deadline: .now() + videoPatience) { showOnce(url) } }
+            work {
+                let file = target(for: url, look: look, asked: asked)
+                DispatchQueue.main.async { showOnce(file) }
+            }
+        }
+    }
+
+    /// Runs off the main queue; the app stays up until every piece is done.
+    func work(_ body: @escaping () -> Void) {
+        inFlight += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            body()
+            DispatchQueue.main.async { self.finished() }
+        }
+    }
+
+    func show(_ files: [URL], in app: URL) {
+        inFlight += 1
+        NSWorkspace.shared.open(files, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { log("open-error \(error.localizedDescription) \(files.map(\.path))") }
+            DispatchQueue.main.async { self.finished() }
+        }
+    }
+
+    func finished() {
+        inFlight -= 1
+        // Linger briefly in case more files arrive in a second open event.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if self.inFlight == 0 { NSApp.terminate(nil) }
         }
     }
 }
 
-func setDefault(_ app: URL) -> Int32 {
+func setDefaults(_ handler: (URL) -> URL) -> Int32 {
     var status: Int32 = 0
-    let done = DispatchSemaphore(value: 0)
-    NSWorkspace.shared.setDefaultApplication(at: app, toOpen: .pdf) { error in
-        if let error { print("error: \(error.localizedDescription)"); status = 1 }
-        done.signal()
+    for (type, player) in openedTypes {
+        var done = false
+        NSWorkspace.shared.setDefaultApplication(at: handler(player), toOpen: type) { error in
+            DispatchQueue.main.async {
+                if let error { print("error: \(type.identifier): \(error.localizedDescription)"); status = 1 }
+                done = true
+            }
+        }
+        while !done { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        print("\(type.identifier): \(NSWorkspace.shared.urlForApplication(toOpen: type)?.path ?? "none")")
     }
-    while done.wait(timeout: .now()) == .timedOut {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-    }
-    let now = NSWorkspace.shared.urlForApplication(toOpen: .pdf)?.path ?? "none"
-    print("default PDF opener: \(now)")
     return status
 }
 
 let args = CommandLine.arguments
-if args.count >= 3 && args[1] == "--check" {
-    let url = URL(fileURLWithPath: args[2])
-    if let light = lightness(of: url) {
-        print(String(format: "lightness %.3f -> %@", light, light > lightThreshold ? "dark copy" : "open as is"))
-        exit(0)
+let files = args.dropFirst(2).map { URL(fileURLWithPath: $0) }
+switch args.count >= 2 ? args[1] : "" {
+case "--check":
+    for file in files {
+        guard let kind = Kind(file), let found = read(file, kind) else {
+            print("as-is\tunreadable\t\(file.path)")
+            continue
+        }
+        let photo = kind != .pdf && found.isPhoto
+        let decision = found.light <= lightThreshold ? "as-is\tdark" : photo ? "as-is\tphoto" : "dark-copy\tlight"
+        print("\(decision)\t" + String(format: "%.2f %.2f %.2f", found.light, found.soft, found.ink) + "\t\(file.path)")
     }
-    print("unreadable or locked -> open as is")
     exit(0)
-} else if args.count >= 2 && args[1] == "--install" {
-    exit(setDefault(Bundle.main.bundleURL))
-} else if args.count >= 2 && args[1] == "--uninstall" {
-    exit(setDefault(preview))
+case "--make":
+    files.forEach { print(target(for: $0, look: .dark).path) }
+    exit(0)
+case "--install": exit(setDefaults { _ in Bundle.main.bundleURL })
+case "--uninstall": exit(setDefaults { $0 })
+default: break
 }
 
 let app = NSApplication.shared
