@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build Dark PDF.app, install it to /Applications, and make it the default PDF opener.
+# Build Dark PDF.app, install it to /Applications, and make it the default opener
+# for PDFs, images and MP4/MOV videos.
 #   DarkPDFOpener/build.sh              build + install + set default
 #   DarkPDFOpener/build.sh --no-default build + install only
 set -euo pipefail
@@ -10,7 +11,7 @@ support="$HOME/Library/Application Support/DarkPDF"
 build="$(mktemp -d)/Dark PDF.app"
 
 mkdir -p "$build/Contents/MacOS" "$build/Contents/Resources"
-swiftc -O "$here/main.swift" -o "$build/Contents/MacOS/DarkPDF"
+swiftc -O "$here/main.swift" "$here/Media.swift" -o "$build/Contents/MacOS/DarkPDF"
 cp "$here/Info.plist" "$build/Contents/Info.plist"
 cp "$repo/vector_invert_pdf_for_preview.py" "$build/Contents/Resources/"
 cp /System/Applications/Preview.app/Contents/Resources/AppIcon.icns "$build/Contents/Resources/AppIcon.icns"

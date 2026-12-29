@@ -31,20 +31,23 @@ brew install ghostscript imagemagick
 
 The raster fallback is more brute-force but can make text blurry at high zoom because pages become images.
 
-## Open every light PDF dark automatically
+## Open every light PDF, image and video dark automatically
 
-`DarkPDFOpener/` builds `Dark PDF.app`, a background app set as the default PDF opener.
+`DarkPDFOpener/` builds `Dark PDF.app`, a background app set as the default opener for PDFs, images (PNG, JPEG, WebP, GIF, TIFF, BMP, HEIC) and MP4/MOV videos.
 When a PDF is opened (double-click, browser download, mail attachment), it samples up to five pages:
 a light PDF is converted with the vector converter and the dark copy opens in Preview; an already dark PDF opens as is.
 
 ```bash
-DarkPDFOpener/build.sh            # build to /Applications, set as default PDF opener
+DarkPDFOpener/build.sh            # build to /Applications, set as default opener
 "/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --check file.pdf   # show the decision
-"/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --uninstall        # give PDFs back to Preview
+"/Applications/Dark PDF.app/Contents/MacOS/DarkPDF" --uninstall        # give files back to Preview and QuickTime Player
 ```
 
-- Right-click one or more PDFs in Finder: `Open in Light Mode` and `Open in Dark Mode`. Light shows the original file; a PDF that is dark to begin with opens as an inverted light copy.
-- Dark copies live in `~/Library/Application Support/DarkPDF/copies/`, keyed by file and converter version, so reopening is instant and notes made in the copy stay. Log: `~/Library/Application Support/DarkPDF/dark-pdf.log`.
+- The dark copy is saved next to the original as `NAME.dark.EXT` (WebP comes out as PNG) and opened. It is remade when the original changes. A copy that has been written on, or a file the app did not make, is never replaced: the next one is `NAME.dark 2.EXT`.
+- Images and videos are plainly inverted, and only digital ones: screenshots, diagrams, chats, notes, plots. Real-life photos, footage and product renders open as they are. The test (`Media.swift`) is how much of the picture has photo-like texture, or a camera name in the file. `--check` prints lightness, texture and ink for any file.
+- A video that takes over 3 seconds to convert opens as it is; its dark copy is there the next time.
+- Right-click files in Finder: `Open in Light Mode` shows the original; `Open in Dark Mode` inverts even a photo.
+- Mail attachments, temporary files and read-only folders get their dark copy in `~/Library/Application Support/DarkPDF/copies/` instead. Log: `~/Library/Application Support/DarkPDF/dark-pdf.log`.
 - Scanned pages (1-bit JBIG2/CCITT images) with an OCR text layer: the OCR words are shown as real font text and the scan pixels under them are wiped; whatever OCR did not cover (rules, figures, missed words) is traced into vector outlines with potrace. Everything stays sharp at any zoom. OCR misreads become visible text. Needs `brew install potrace jbig2dec` (build.sh does it).
 - Pages are 0.18 gray so their edges show against Preview's dark gutter.
 - Opening from inside Preview (File > Open, Open Recent) or with Open With > Preview skips the app and shows the original.
